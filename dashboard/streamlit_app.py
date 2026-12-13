@@ -1,974 +1,370 @@
-import streamlit as st
+"""Interactive Streamlit dashboard for Telco Churn, Actuarial Survival & EMP Retention."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from typing import Any, Dict, Optional
+
+import joblib
+import numpy as np
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
-import numpy as np
-from datetime import datetime
-import os
+import streamlit as st
+from sklearn.model_selection import train_test_split
+from statsmodels.stats.proportion import proportion_confint
 
-# Set page config
-st.set_page_config(
-    page_title="Banking Customer Churn Analytics",
-    page_icon="🏦",
-    layout="wide",
-    initial_sidebar_state="expanded"
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from scripts.metrics import compute_empc, compute_individual_retention_ev
+from scripts.preprocessing import (
+    ACTIVE_PORTFOLIO_FEATURES,
+    ADDON_SERVICE_COLS,
+    load_and_clean_telco_data,
 )
+from scripts.survival import kaplan_meier_curve, logrank_test_groups
 
-# Custom CSS
-st.markdown("""
-    <style>
-        .main {
-            background-color: #f5f7f9;
-        }
-        .stMetric {
-            background-color: white;
-            padding: 15px;
-            border-radius: 10px;
-            box-shadow: 0 2px 4px rgba(0,0,0,0.1);
-        }
-        .insight-card {
-            background-color: white;
-            padding: 20px;
-            border-radius: 10px;
-            box-shadow: 0 2px 4px rgba(0,0,0,0.1);
-            margin: 10px 0;
-        }
-        h1, h2, h3 {
-            color: #1f4287;
-        }
-    </style>
-""", unsafe_allow_html=True)
 
-# Data loading function
+def compute_portfolio_kpis(
+    df: pd.DataFrame, active_probs: Optional[np.ndarray] = None
+) -> Dict[str, float]:
+    """Compute exact portfolio KPIs without using leaking Churn Score."""
+    n_total = len(df)
+    churn_mask = df["Churn Value"] == 1
+    active_mask = ~churn_mask
+    total_mrr = float(df["Monthly Charges"].sum())
+    realized_churn_mrr = float(df.loc[churn_mask, "Monthly Charges"].sum())
+    active_mrr = float(df.loc[active_mask, "Monthly Charges"].sum())
+    expected_active_mrr_at_risk = (
+        float(np.sum(active_probs * df.loc[active_mask, "Monthly Charges"].to_numpy()))
+        if active_probs is not None
+        else float("nan")
+    )
+    return {
+        "n_total": float(n_total),
+        "n_churned": float(churn_mask.sum()),
+        "n_active": float(active_mask.sum()),
+        "churn_rate": float(df["Churn Value"].mean()),
+        "avg_tenure_months": float(df["Tenure Months"].mean()),
+        "total_mrr": total_mrr,
+        "realized_churn_mrr": realized_churn_mrr,
+        "active_mrr": active_mrr,
+        "expected_active_mrr_at_risk": expected_active_mrr_at_risk,
+    }
+
+
+def build_subscriber_feature_row(
+    tenure_months: int,
+    monthly_charges: float,
+    contract: str,
+    internet_service: str,
+    payment_method: str,
+    online_security: str,
+    dependents: str = "No",
+    paperless_billing: str = "Yes",
+) -> pd.DataFrame:
+    """Construct a consistent single-subscriber feature DataFrame from modal defaults."""
+    addon_default = "No internet service" if internet_service == "No" else "No"
+    sec_val = "No internet service" if internet_service == "No" else online_security
+    row: Dict[str, Any] = {
+        "Tenure Months": int(tenure_months),
+        "Monthly Charges": float(monthly_charges),
+        "Avg_Monthly_Charge_Drift": 0.0,
+        "Has_AutoPay": int("(automatic)" in payment_method),
+        "Gender": "Female",
+        "Senior Citizen": "No",
+        "Partner": "No",
+        "Dependents": dependents,
+        "Phone Service": "Yes",
+        "Multiple Lines": "No",
+        "Internet Service": internet_service,
+        "Online Security": sec_val,
+        "Online Backup": addon_default,
+        "Device Protection": addon_default,
+        "Tech Support": addon_default,
+        "Streaming TV": addon_default,
+        "Streaming Movies": addon_default,
+        "Contract": contract,
+        "Paperless Billing": paperless_billing,
+        "Payment Method": payment_method,
+    }
+    row["AddOn_Service_Count"] = sum(1 for col in ADDON_SERVICE_COLS if row[col] == "Yes")
+    return pd.DataFrame([row])[ACTIVE_PORTFOLIO_FEATURES]
+
+
 @st.cache_data
-def load_data():
-    try:
-        data_path = os.path.join('data', 'Telco_customer_churn.xlsx')
-        df = pd.read_excel(data_path)
-        
-        # Convert Total Charges to numeric
-        df['Total Charges'] = pd.to_numeric(df['Total Charges'], errors='coerce')
-        
-        # Fill missing values
-        df['Total Charges'].fillna(df['Monthly Charges'], inplace=True)
-        
-        # Ensure numeric columns are properly typed
-        df['Monthly Charges'] = pd.to_numeric(df['Monthly Charges'], errors='coerce')
-        df['Tenure Months'] = pd.to_numeric(df['Tenure Months'], errors='coerce')
-        
-        # Calculate additional metrics
-        df['Revenue_Risk'] = df['Monthly Charges'] * df['Churn Value']
-        df['Customer_Lifetime'] = df['Total Charges'] / df['Monthly Charges']
-        
-        return df
-    except Exception as e:
-        st.error(f"Error loading data: {str(e)}")
-        return None
+def _load_data() -> pd.DataFrame:
+    return load_and_clean_telco_data(ROOT_DIR / "data" / "Telco_customer_churn.xlsx")
 
-# Load data
-df = load_data()
 
-# Title
-st.title("🏦 Banking Customer Churn Analytics")
-st.markdown("""
-    This dashboard provides comprehensive insights into customer churn patterns, 
-    helping identify at-risk customers and optimize retention strategies.
-""")
+@st.cache_resource
+def _load_artifacts() -> tuple[Any, Dict[str, Any]]:
+    pipe = joblib.load(ROOT_DIR / "models" / "churn_pipeline.joblib")
+    meta = json.loads((ROOT_DIR / "models" / "model_metadata.json").read_text(encoding="utf-8"))
+    return pipe, meta
 
-# Sidebar navigation
-st.sidebar.title("Navigation")
-page = st.sidebar.radio(
-    "Select Analysis",
-    ["Executive Summary", "Customer Segments", "Risk Factors", "Financial Impact", "Retention Strategies"]
-)
 
-if df is not None:
-    if page == "Executive Summary":
-        st.header("Executive Summary")
-        
-        # Key Performance Indicators (KPIs)
-        st.subheader("📊 Key Performance Indicators")
-        
-        col1, col2, col3, col4 = st.columns(4)
-        
-        with col1:
-            total_customers = len(df)
-            st.metric("Total Customers", f"{total_customers:,}")
-            
-        with col2:
-            churn_rate = (df['Churn Value'].mean() * 100).round(2)
-            industry_avg = 15.0  # Banking industry average
-            delta = industry_avg - churn_rate
-            st.metric("Churn Rate", f"{churn_rate}%", 
-                     f"{abs(delta):.1f}% {'below' if delta > 0 else 'above'} industry average")
-            
-        with col3:
-            avg_tenure = df['Tenure Months'].mean().round(1)
-            st.metric("Avg. Tenure (Months)", f"{avg_tenure:.1f}", 
-                     f"{(avg_tenure/12):.1f} years")
-            
-        with col4:
-            monthly_revenue = df['Monthly Charges'].sum()
-            at_risk_revenue = df[df['Churn Value'] == 1]['Monthly Charges'].sum()
-            st.metric("Monthly Revenue at Risk", 
-                     f"${at_risk_revenue:,.2f}", 
-                     f"{(at_risk_revenue/monthly_revenue*100):.1f}% of total revenue")
+def main() -> None:
+    st.set_page_config(
+        page_title="Telco Churn & Actuarial Persistency Analytics",
+        page_icon="📊",
+        layout="wide",
+        initial_sidebar_state="expanded",
+    )
 
-        # Executive Insights
-        st.subheader("💡 Executive Insights")
-        
-        # Calculate key metrics for insights
-        mtm_churn = df[df['Contract'] == 'Month-to-month']['Churn Value'].mean() * 100
-        long_term_churn = df[df['Contract'] != 'Month-to-month']['Churn Value'].mean() * 100
-        high_value_churn = df[df['Monthly Charges'] > df['Monthly Charges'].median()]['Churn Value'].mean() * 100
-        service_adoption = df[['Online Security', 'Online Backup', 'Device Protection', 'Tech Support']].apply(lambda x: (x == 'Yes').mean() * 100)
-        
+    df = _load_data()
+    pipeline, metadata = _load_artifacts()
+
+    active_mask = df["Churn Value"] == 0
+    all_probs = pipeline.predict_proba(df[ACTIVE_PORTFOLIO_FEATURES])[:, 1]
+    active_probs = all_probs[active_mask.to_numpy()]
+    kpis = compute_portfolio_kpis(df, active_probs=active_probs)
+
+    # Reconstruct exact held-out test indices for unbiased out-of-sample EMPC simulation
+    _, idx_test = train_test_split(
+        df.index.to_numpy(),
+        test_size=0.2,
+        stratify=df["Churn Value"].to_numpy(),
+        random_state=42,
+    )
+    y_test = df.loc[idx_test, "Churn Value"].to_numpy()
+    probs_test = all_probs[idx_test]
+
+    st.title("Telco Customer Churn, Survival & EMP Retention Analytics")
+    st.caption(
+        "Dataset: IBM California Telecommunications Customer Churn (N = 7,043; 26.54% churn) | "
+        "Methodology transferable to insurance policyholder lapse and subscription persistency."
+    )
+
+    page = st.sidebar.radio(
+        "Navigation",
+        [
+            "Executive Overview",
+            "Survival & Lapse Analysis",
+            "Model Diagnostics & Risk Scoring",
+            "EMP Retention Simulator",
+        ],
+    )
+
+    if page == "Executive Overview":
+        st.header("Portfolio Persistency & Revenue Exposure")
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Total Subscribers", f"{int(kpis['n_total']):,}", f"{int(kpis['n_active']):,} active")
+        c2.metric("Observed Churn Rate", f"{kpis['churn_rate']:.2%}", f"{int(kpis['n_churned']):,} churned")
+        c3.metric("Realized Churned MRR", f"${kpis['realized_churn_mrr']:,.2f}", f"{kpis['realized_churn_mrr']/kpis['total_mrr']:.1%} of total MRR")
+        c4.metric(
+            "Expected Active MRR at Risk",
+            f"${kpis['expected_active_mrr_at_risk']:,.2f}",
+            f"across {int(kpis['n_active']):,} active accounts",
+        )
+
         col1, col2 = st.columns(2)
-        
         with col1:
-            st.markdown("""
-            <div class="insight-card">
-                <h3>🎯 Key Findings</h3>
-                <ul>
-                    <li>Month-to-month contracts show {:.1f}x higher churn rate compared to long-term contracts</li>
-                    <li>High-value customers (>${:.0f}/month) have {:.1f}% churn rate</li>
-                    <li>Average service adoption rate is only {:.1f}%</li>
-                    <li>{:.1f}% of churned customers cited competitor offers as the reason</li>
-                </ul>
-            </div>
-            """.format(
-                mtm_churn / long_term_churn,
-                df['Monthly Charges'].median(),
-                high_value_churn,
-                service_adoption.mean(),
-                (df[df['Churn Value'] == 1]['Churn Reason'].str.contains('competitor', case=False, na=False).mean() * 100)
-            ), unsafe_allow_html=True)
-            
-        with col2:
-            st.markdown("""
-            <div class="insight-card">
-                <h3>🚀 Recommended Actions</h3>
-                <ul>
-                    <li>Launch targeted retention campaigns for month-to-month customers</li>
-                    <li>Develop competitive service bundles to increase adoption</li>
-                    <li>Implement early warning system for high-value customers</li>
-                    <li>Review pricing strategy against competitors</li>
-                </ul>
-            </div>
-            """, unsafe_allow_html=True)
-        
-        # Churn Distribution Analysis
-        st.subheader("📈 Churn Distribution Analysis")
-        
-        col1, col2 = st.columns(2)
-        
-        with col1:
-            # Enhanced Contract Analysis
-            contract_churn = df.groupby('Contract').agg({
-                'Churn Value': ['mean', 'count']
-            }).reset_index()
-            contract_churn.columns = ['Contract', 'Churn Rate', 'Customer Count']
-            contract_churn['Churn Rate'] = contract_churn['Churn Rate'] * 100
-            
-            fig = px.bar(contract_churn,
-                        x='Contract',
-                        y='Churn Rate',
-                        title='Churn Rate by Contract Type',
-                        text=contract_churn['Churn Rate'].round(1).astype(str) + '%',
-                        color='Churn Rate',
-                        color_continuous_scale='RdYlGn_r',
-                        custom_data=['Customer Count'])
-            
-            fig.update_traces(
-                textposition='outside',
-                hovertemplate="<br>".join([
-                    "Contract: %{x}",
-                    "Churn Rate: %{text}",
-                    "Customer Count: %{customdata[0]:,.0f}",
-                    "<extra></extra>"
-                ])
+            dim = st.selectbox("Segment Dimension", ["Contract", "Internet Service", "Payment Method"])
+            grp = df.groupby(dim, observed=True)["Churn Value"].agg(n="count", k="sum", rate="mean").reset_index()
+            lo, hi = proportion_confint(grp["k"], grp["n"], method="wilson")
+            grp["rate_pct"] = 100.0 * grp["rate"]
+            grp["err_lo"] = 100.0 * (grp["rate"] - lo)
+            grp["err_hi"] = 100.0 * (hi - grp["rate"])
+            fig = px.bar(
+                grp.sort_values("rate_pct"),
+                x="rate_pct",
+                y=dim,
+                orientation="h",
+                error_x="err_hi",
+                error_x_minus="err_lo",
+                text=grp.sort_values("rate_pct")["rate_pct"].round(1).astype(str) + "%",
+                title=f"Observed Churn Rate by {dim} (95% Wilson CI)",
+                labels={"rate_pct": "Churn Rate (%)"},
+                color="rate_pct",
+                color_continuous_scale="RdYlGn_r",
             )
+            fig.update_traces(textposition="outside")
             st.plotly_chart(fig, use_container_width=True)
-            
-            # Add analysis
-            highest_churn = contract_churn.loc[contract_churn['Churn Rate'].idxmax()]
-            st.info(f"📊 {highest_churn['Contract']} contracts have the highest churn rate at {highest_churn['Churn Rate']:.1f}%, "
-                   f"affecting {highest_churn['Customer Count']:,} customers.")
-            
-        with col2:
-            # Enhanced Churn Reasons Analysis
-            churn_reasons = df[df['Churn Value'] == 1]['Churn Reason'].value_counts().head(5)
-            total_churned = len(df[df['Churn Value'] == 1])
-            
-            fig = px.pie(
-                values=churn_reasons.values,
-                names=churn_reasons.index,
-                title='Top 5 Churn Reasons',
-                hole=0.4
-            )
-            
-            fig.update_traces(
-                textposition='outside',
-                textinfo='label+percent',
-                hovertemplate="<br>".join([
-                    "Reason: %{label}",
-                    "Count: %{value:,.0f}",
-                    "Percentage: %{percent}",
-                    "<extra></extra>"
-                ])
-            )
-            st.plotly_chart(fig, use_container_width=True)
-            
-            # Add analysis
-            top_reason = churn_reasons.index[0]
-            top_reason_pct = (churn_reasons.values[0] / total_churned * 100)
-            st.info(f"🔍 '{top_reason}' is the leading churn reason, accounting for {top_reason_pct:.1f}% of all churned customers.")
-            
-    elif page == "Customer Segments":
-        st.header("Customer Segmentation Analysis")
-        
-        # Overview metrics
-        st.subheader("📊 Customer Portfolio Overview")
-        
-        col1, col2, col3, col4 = st.columns(4)
-        
-        with col1:
-            avg_monthly = df['Monthly Charges'].mean()
-            st.metric("Avg. Monthly Charges", 
-                     f"${avg_monthly:.2f}",
-                     f"${df[df['Churn Value'] == 1]['Monthly Charges'].mean() - avg_monthly:.2f} for churned")
-            
-        with col2:
-            avg_tenure = df['Tenure Months'].mean()
-            st.metric("Avg. Customer Tenure",
-                     f"{avg_tenure:.1f} months",
-                     f"{df[df['Churn Value'] == 1]['Tenure Months'].mean() - avg_tenure:.1f} for churned")
-            
-        with col3:
-            service_penetration = df[['Online Security', 'Online Backup', 'Device Protection', 'Tech Support']].apply(lambda x: (x == 'Yes').mean() * 100).mean()
-            st.metric("Service Adoption Rate",
-                     f"{service_penetration:.1f}%",
-                     f"{service_penetration - df[df['Churn Value'] == 1][['Online Security', 'Online Backup', 'Device Protection', 'Tech Support']].apply(lambda x: (x == 'Yes').mean() * 100).mean():.1f}% vs churned")
-            
-        with col4:
-            paperless_rate = (df['Paperless Billing'] == 'Yes').mean() * 100
-            st.metric("Paperless Billing Rate",
-                     f"{paperless_rate:.1f}%",
-                     f"{((df[df['Churn Value'] == 1]['Paperless Billing'] == 'Yes').mean() * 100) - paperless_rate:.1f}% for churned")
-        
-        try:
-            # Customer Value Segmentation
-            st.subheader("💎 Customer Value Analysis")
-            
-            # Create value segments
-            df['Value_Segment'] = pd.qcut(df['Monthly Charges'], q=3, labels=['Budget', 'Mid-tier', 'Premium'])
-            
-            # Calculate segment metrics
-            segment_metrics = df.groupby('Value_Segment').agg({
-                'Churn Value': 'mean',
-                'Monthly Charges': 'mean',
-                'Tenure Months': 'mean',
-                'CustomerID': 'count'
-            }).round(2)
-            
-            segment_metrics.columns = ['Churn Rate', 'Avg Monthly Charges', 'Avg Tenure', 'Customer Count']
-            segment_metrics['Churn Rate'] = segment_metrics['Churn Rate'] * 100
-            
-            # Display segment metrics
-            st.dataframe(segment_metrics.style.format({
-                'Churn Rate': '{:.1f}%',
-                'Avg Monthly Charges': '${:.2f}',
-                'Avg Tenure': '{:.1f} months',
-                'Customer Count': '{:,.0f}'
-            }))
-            
-            # Customer Distribution Visualization
-            st.subheader("📊 Customer Distribution Analysis")
-            
-            # Clean and prepare data for visualization
-            plot_df = df.copy()
-            plot_df = plot_df.dropna(subset=['Tenure Months', 'Monthly Charges', 'Total Charges'])
-            
-            # Normalize Total Charges for bubble size
-            plot_df['Size'] = (plot_df['Total Charges'] - plot_df['Total Charges'].min()) / \
-                            (plot_df['Total Charges'].max() - plot_df['Total Charges'].min()) * 30 + 5
-            
-            # Create enhanced scatter plot
-            fig = px.scatter(plot_df,
-                           x='Tenure Months',
-                           y='Monthly Charges',
-                           color='Churn Label',
-                           size='Size',
-                           hover_data={
-                               'Size': False,
-                               'Total Charges': ':$.2f',
-                               'Contract': True,
-                               'Payment Method': True,
-                               'Value_Segment': True
-                           },
-                           title='Customer Distribution by Tenure and Monthly Charges',
-                           labels={
-                               'Tenure Months': 'Tenure (Months)',
-                               'Monthly Charges': 'Monthly Charges ($)'
-                           },
-                           color_discrete_map={'Yes': '#ff6b6b', 'No': '#4ecdc4'})
-            
-            fig.update_layout(
-                annotations=[{
-                    'text': 'Bubble size represents total customer spend',
-                    'xref': 'paper',
-                    'yref': 'paper',
-                    'x': 0,
-                    'y': -0.1,
-                    'showarrow': False,
-                    'font': {'size': 10, 'color': 'gray'}
-                }]
-            )
-            
-            st.plotly_chart(fig, use_container_width=True)
-            
-            # Add distribution insights
-            col1, col2 = st.columns(2)
-            
-            with col1:
-                st.markdown("""
-                <div class="insight-card">
-                    <h3>📈 Distribution Insights</h3>
-                    <ul>
-                        <li>High concentration of churned customers in early tenure months</li>
-                        <li>Premium segment shows higher retention in long-term contracts</li>
-                        <li>Clear correlation between contract type and churn risk</li>
-                        <li>Higher monthly charges correlate with increased churn risk in new customers</li>
-                    </ul>
-                </div>
-                """, unsafe_allow_html=True)
-            
-            with col2:
-                st.markdown("""
-                <div class="insight-card">
-                    <h3>🎯 Targeting Opportunities</h3>
-                    <ul>
-                        <li>Focus retention efforts on first 12 months of customer lifecycle</li>
-                        <li>Develop specialized offerings for each value segment</li>
-                        <li>Create early engagement programs for high-value customers</li>
-                        <li>Design targeted upgrade paths for budget segment</li>
-                    </ul>
-                </div>
-                """, unsafe_allow_html=True)
-            
-            # Service Adoption Analysis
-            st.subheader("🔧 Service Adoption Analysis")
-            
-            col1, col2 = st.columns(2)
-            
-            with col1:
-                # Enhanced Contract Distribution
-                contract_dist = df.groupby(['Contract', 'Churn Label']).size().unstack(fill_value=0)
-                contract_dist_pct = contract_dist.div(contract_dist.sum(axis=1), axis=0) * 100
-                
-                fig = px.bar(
-                    contract_dist_pct.reset_index(),
-                    x='Contract',
-                    y=['No', 'Yes'],
-                    title='Customer Distribution by Contract Type',
-                    labels={'value': 'Percentage', 'variable': 'Churned'},
-                    color_discrete_map={'No': '#4ecdc4', 'Yes': '#ff6b6b'}
-                )
-                
-                fig.update_layout(barmode='stack')
-                fig.update_traces(texttemplate='%{y:.1f}%', textposition='inside')
-                
-                st.plotly_chart(fig, use_container_width=True)
-                
-                # Add contract insights
-                best_contract = contract_dist_pct['Yes'].idxmin()
-                worst_contract = contract_dist_pct['Yes'].idxmax()
-                st.info(f"📋 {best_contract} contracts show lowest churn at {contract_dist_pct.loc[best_contract, 'Yes']:.1f}%, "
-                       f"while {worst_contract} contracts have {contract_dist_pct.loc[worst_contract, 'Yes']:.1f}% churn rate")
-            
-            with col2:
-                # Enhanced Service Adoption
-                services = ['Online Security', 'Online Backup', 'Device Protection', 'Tech Support']
-                service_adoption = df[services].apply(lambda x: (x == 'Yes').mean() * 100)
-                service_impact = df.groupby(services).agg({
-                    'Churn Value': ['mean', 'count']
-                }).reset_index()
-                
-                fig = px.bar(
-                    x=service_adoption.index,
-                    y=service_adoption.values,
-                    title='Service Adoption Rates and Churn Impact',
-                    labels={'x': 'Service', 'y': 'Adoption Rate (%)'},
-                    color=service_adoption.values,
-                    color_continuous_scale='Viridis'
-                )
-                
-                fig.update_traces(
-                    text=service_adoption.values.round(1).astype(str) + '%',
-                    textposition='outside'
-                )
-                
-                st.plotly_chart(fig, use_container_width=True)
-                
-                # Add service insights
-                lowest_adoption = service_adoption.idxmin()
-                highest_adoption = service_adoption.idxmax()
-                st.info(f"🔧 {highest_adoption} has highest adoption at {service_adoption[highest_adoption]:.1f}%, "
-                       f"while {lowest_adoption} needs attention at {service_adoption[lowest_adoption]:.1f}%")
-        
-        except Exception as e:
-            st.error(f"Error in Customer Segments visualization: {str(e)}")
-            st.write("Please check the data format and try again.")
-            
-    elif page == "Risk Factors":
-        st.header("Churn Risk Analysis")
-        
-        # Risk Overview
-        st.subheader("🎯 Risk Overview")
-        
-        # Calculate key risk metrics
-        high_risk_count = len(df[df['Churn Score'] >= 80])
-        medium_risk_count = len(df[(df['Churn Score'] >= 50) & (df['Churn Score'] < 80)])
-        low_risk_count = len(df[df['Churn Score'] < 50])
-        
-        col1, col2, col3 = st.columns(3)
-        
-        with col1:
-            st.metric("High Risk Customers",
-                     f"{high_risk_count:,}",
-                     f"{high_risk_count/len(df)*100:.1f}% of base")
-            
-        with col2:
-            st.metric("Medium Risk Customers",
-                     f"{medium_risk_count:,}",
-                     f"{medium_risk_count/len(df)*100:.1f}% of base")
-            
-        with col3:
-            st.metric("Low Risk Customers",
-                     f"{low_risk_count:,}",
-                     f"{low_risk_count/len(df)*100:.1f}% of base")
-        
-        # Risk Factor Analysis
-        st.subheader("📊 Key Risk Indicators")
-        
-        col1, col2 = st.columns(2)
-        
-        with col1:
-            try:
-                # Enhanced Tenure Analysis
-                df['Tenure_Range'] = pd.cut(
-                    df['Tenure Months'].dropna(),
-                    bins=[0, 12, 24, 36, 48, float('inf')],
-                    labels=['0-12 months', '13-24 months', '25-36 months', '37-48 months', '48+ months']
-                )
-                
-                tenure_analysis = df.groupby('Tenure_Range').agg({
-                    'Churn Value': ['mean', 'count'],
-                    'Monthly Charges': 'mean',
-                    'CLTV': 'mean'
-                }).round(2)
-                
-                tenure_analysis.columns = ['Churn Rate', 'Customer Count', 'Avg Monthly Charges', 'Avg CLTV']
-                tenure_analysis['Churn Rate'] = tenure_analysis['Churn Rate'] * 100
-                
-                # Create enhanced visualization
-                fig = px.bar(
-                    tenure_analysis.reset_index(),
-                    x='Tenure_Range',
-                    y='Churn Rate',
-                    text=tenure_analysis['Churn Rate'].round(1).astype(str) + '%',
-                    title='Churn Rate by Customer Tenure',
-                    labels={
-                        'Tenure_Range': 'Tenure Range',
-                        'Churn Rate': 'Churn Rate (%)'
-                    },
-                    color='Churn Rate',
-                    color_continuous_scale='RdYlGn_r',
-                    custom_data=['Customer Count', 'Avg Monthly Charges', 'Avg CLTV']
-                )
-                
-                fig.update_traces(
-                    textposition='outside',
-                    hovertemplate="<br>".join([
-                        "Tenure: %{x}",
-                        "Churn Rate: %{text}",
-                        "Customers: %{customdata[0]:,.0f}",
-                        "Avg. Monthly: $%{customdata[1]:.2f}",
-                        "Avg. CLTV: $%{customdata[2]:,.2f}",
-                        "<extra></extra>"
-                    ])
-                )
-                
-                st.plotly_chart(fig, use_container_width=True)
-                
-                # Add tenure insights
-                highest_risk_tenure = tenure_analysis['Churn Rate'].idxmax()
-                st.info(f"⚠️ Highest risk period: {highest_risk_tenure} with {tenure_analysis.loc[highest_risk_tenure, 'Churn Rate']:.1f}% churn rate, "
-                       f"affecting {tenure_analysis.loc[highest_risk_tenure, 'Customer Count']:,.0f} customers")
-                
-            except Exception as e:
-                st.error(f"Error in tenure analysis: {str(e)}")
-        
-        with col2:
-            try:
-                # Enhanced Payment Method Analysis
-                payment_analysis = df.groupby('Payment Method').agg({
-                    'Churn Value': ['mean', 'count'],
-                    'Monthly Charges': 'mean',
-                    'CLTV': 'mean'
-                }).round(2)
-                
-                payment_analysis.columns = ['Churn Rate', 'Customer Count', 'Avg Monthly Charges', 'Avg CLTV']
-                payment_analysis['Churn Rate'] = payment_analysis['Churn Rate'] * 100
-                
-                fig = px.bar(
-                    payment_analysis.reset_index(),
-                    x='Payment Method',
-                    y='Churn Rate',
-                    text=payment_analysis['Churn Rate'].round(1).astype(str) + '%',
-                    title='Churn Rate by Payment Method',
-                    color='Churn Rate',
-                    color_continuous_scale='RdYlGn_r',
-                    custom_data=['Customer Count', 'Avg Monthly Charges', 'Avg CLTV']
-                )
-                
-                fig.update_traces(
-                    textposition='outside',
-                    hovertemplate="<br>".join([
-                        "Method: %{x}",
-                        "Churn Rate: %{text}",
-                        "Customers: %{customdata[0]:,.0f}",
-                        "Avg. Monthly: $%{customdata[1]:.2f}",
-                        "Avg. CLTV: $%{customdata[2]:,.2f}",
-                        "<extra></extra>"
-                    ])
-                )
-                
-                fig.update_layout(xaxis_tickangle=-45)
-                st.plotly_chart(fig, use_container_width=True)
-                
-                # Add payment method insights
-                riskiest_payment = payment_analysis['Churn Rate'].idxmax()
-                st.info(f"💳 {riskiest_payment} shows highest risk with {payment_analysis.loc[riskiest_payment, 'Churn Rate']:.1f}% churn rate, "
-                       f"impacting {payment_analysis.loc[riskiest_payment, 'Customer Count']:,.0f} customers")
-                
-            except Exception as e:
-                st.error(f"Error in payment method analysis: {str(e)}")
-        
-        # Risk Patterns and Insights
-        st.subheader("🔍 Risk Patterns & Insights")
-        
-        col1, col2 = st.columns(2)
-        
-        with col1:
-            st.markdown("""
-            <div class="insight-card">
-                <h3>⚠️ High-Risk Indicators</h3>
-                <ul>
-                    <li>Early tenure customers (0-12 months)</li>
-                    <li>Month-to-month contracts</li>
-                    <li>Electronic check payments</li>
-                    <li>High monthly charges without service adoption</li>
-                </ul>
-            </div>
-            """, unsafe_allow_html=True)
-            
-        with col2:
-            st.markdown("""
-            <div class="insight-card">
-                <h3>🛡️ Protective Factors</h3>
-                <ul>
-                    <li>Long-term contracts</li>
-                    <li>Multiple service subscriptions</li>
-                    <li>Automatic payment methods</li>
-                    <li>Consistent billing history</li>
-                </ul>
-            </div>
-            """, unsafe_allow_html=True)
-        
-        # Additional Risk Metrics
-        st.subheader("📈 Risk Factor Analysis")
-        
-        try:
-            col1, col2, col3 = st.columns(3)
-            
-            with col1:
-                # Contract Type Risk
-                contract_risk = df.groupby('Contract')['Churn Value'].mean() * 100
-                highest_contract_risk = contract_risk.idxmax()
-                st.metric(
-                    "Highest Risk Contract",
-                    highest_contract_risk,
-                    f"{contract_risk[highest_contract_risk]:.1f}% Churn Rate"
-                )
-            
-            with col2:
-                # Service Impact
-                service_cols = ['Online Security', 'Online Backup', 'Device Protection', 'Tech Support']
-                df['Service_Count'] = df[service_cols].apply(lambda x: (x == 'Yes').sum(), axis=1)
-                service_impact = df.groupby('Service_Count')['Churn Value'].mean() * 100
-                st.metric(
-                    "Service Impact",
-                    f"{service_impact.min():.1f}% Churn",
-                    f"with {service_impact.idxmin()} services"
-                )
-            
-            with col3:
-                # Price Sensitivity
-                df['Charge_Level'] = pd.qcut(df['Monthly Charges'], q=3, labels=['Low', 'Medium', 'High'])
-                charge_impact = df.groupby('Charge_Level')['Churn Value'].mean() * 100
-                highest_charge_risk = charge_impact.idxmax()
-                st.metric(
-                    "Price Sensitivity",
-                    f"{highest_charge_risk} Charges",
-                    f"{charge_impact[highest_charge_risk]:.1f}% Churn Rate"
-                )
-        
-        except Exception as e:
-            st.error(f"Error in risk metrics calculation: {str(e)}")
-        
-        # Mitigation Strategies
-        st.subheader("🎯 Risk Mitigation Strategies")
-        
-        st.markdown("""
-        <div class="insight-card">
-            <h3>Recommended Actions</h3>
-            <ol>
-                <li><strong>Early Tenure Focus:</strong>
-                    <ul>
-                        <li>Implement enhanced onboarding program</li>
-                        <li>Schedule regular check-ins during first 12 months</li>
-                        <li>Provide special offers for contract upgrades</li>
-                    </ul>
-                </li>
-                <li><strong>Payment Method Optimization:</strong>
-                    <ul>
-                        <li>Promote automatic payment enrollment</li>
-                        <li>Offer incentives for switching from high-risk payment methods</li>
-                        <li>Streamline payment processing</li>
-                    </ul>
-                </li>
-                <li><strong>Service Adoption:</strong>
-                    <ul>
-                        <li>Create bundled service packages</li>
-                        <li>Implement targeted service promotions</li>
-                        <li>Develop loyalty rewards program</li>
-                    </ul>
-                </li>
-                <li><strong>Price Sensitivity Management:</strong>
-                    <ul>
-                        <li>Review pricing strategy for high-risk segments</li>
-                        <li>Introduce flexible payment options</li>
-                        <li>Develop value-added services</li>
-                    </ul>
-                </li>
-            </ol>
-        </div>
-        """, unsafe_allow_html=True)
-            
-    elif page == "Financial Impact":
-        st.header("Financial Impact Analysis")
-        
-        # Financial Overview
-        st.subheader("💰 Financial Overview")
-        
-        # Calculate key financial metrics
-        total_monthly_revenue = df['Monthly Charges'].sum()
-        at_risk_revenue = df[df['Churn Value'] == 1]['Monthly Charges'].sum()
-        avg_cltv = df['CLTV'].mean()
-        at_risk_cltv = df[df['Churn Value'] == 1]['CLTV'].sum()
-        
-        col1, col2, col3, col4 = st.columns(4)
-        
-        with col1:
-            st.metric(
-                "Monthly Revenue",
-                f"${total_monthly_revenue:,.2f}",
-                f"${df['Monthly Charges'].mean():.2f} avg/customer"
-            )
-            
-        with col2:
-            st.metric(
-                "Revenue at Risk",
-                f"${at_risk_revenue:,.2f}",
-                f"{(at_risk_revenue/total_monthly_revenue*100):.1f}% of total"
-            )
-            
-        with col3:
-            st.metric(
-                "Avg. Customer LTV",
-                f"${avg_cltv:,.2f}",
-                f"${df[df['Churn Value'] == 1]['CLTV'].mean() - avg_cltv:.2f} for churned"
-            )
-            
-        with col4:
-            st.metric(
-                "Total LTV at Risk",
-                f"${at_risk_cltv:,.2f}",
-                f"{(at_risk_cltv/df['CLTV'].sum()*100):.1f}% of total"
-            )
-        
-        # Revenue Risk Analysis
-        st.subheader("📊 Revenue Risk Analysis")
-        
-        col1, col2 = st.columns(2)
-        
-        with col1:
-            # Enhanced Revenue at Risk Gauge
-            fig = go.Figure(go.Indicator(
-                mode="gauge+number+delta",
-                value=at_risk_revenue/total_monthly_revenue*100,
-                title={'text': "Revenue at Risk (%)"},
-                delta={'reference': 15,  # Industry benchmark
-                       'increasing': {'color': "red"},
-                       'decreasing': {'color': "green"}},
-                gauge={
-                    'axis': {'range': [0, 100]},
-                    'bar': {'color': "#ff6b6b"},
-                    'steps': [
-                        {'range': [0, 20], 'color': "#4ecdc4"},
-                        {'range': [20, 40], 'color': "#ffe66d"},
-                        {'range': [40, 100], 'color': "#ff6b6b"}
-                    ],
-                    'threshold': {
-                        'line': {'color': "red", 'width': 4},
-                        'thickness': 0.75,
-                        'value': 15  # Industry benchmark
-                    }
-                }
-            ))
-            
-            fig.update_layout(
-                annotations=[{
-                    'text': 'Compared to 15% industry benchmark',
-                    'x': 0.5,
-                    'y': 0.25,
-                    'showarrow': False,
-                    'font': {'size': 10}
-                }]
-            )
-            
-            st.plotly_chart(fig, use_container_width=True)
-            
-            # Add risk level insight
-            risk_level = "High" if at_risk_revenue/total_monthly_revenue > 0.2 else "Medium" if at_risk_revenue/total_monthly_revenue > 0.1 else "Low"
-            st.info(f"⚠️ Current revenue risk level: {risk_level}")
-        
-        with col2:
-            # Enhanced CLTV Analysis
-            fig = px.box(
-                df,
-                x='Contract',
-                y='CLTV',
-                color='Churn Label',
-                title='Customer Lifetime Value Distribution',
-                labels={'CLTV': 'Customer Lifetime Value ($)'},
-                color_discrete_map={'Yes': '#ff6b6b', 'No': '#4ecdc4'}
-            )
-            
-            fig.update_layout(
-                annotations=[{
-                    'text': f'Average CLTV: ${avg_cltv:,.2f}',
-                    'xref': 'paper',
-                    'yref': 'paper',
-                    'x': 0,
-                    'y': -0.15,
-                    'showarrow': False,
-                    'font': {'size': 10}
-                }]
-            )
-            
-            st.plotly_chart(fig, use_container_width=True)
-            
-            # Add CLTV insight
-            best_contract = df.groupby('Contract')['CLTV'].mean().idxmax()
-            st.info(f"💎 {best_contract} contracts show highest average CLTV at ${df[df['Contract'] == best_contract]['CLTV'].mean():,.2f}")
-        
-        # Financial Impact by Segment
-        st.subheader("📈 Financial Impact by Segment")
-        
-        try:
-            # Create segment analysis
-            df['Revenue_Segment'] = pd.qcut(df['Monthly Charges'], q=3, labels=['Low', 'Medium', 'High'])
-            
-            segment_analysis = df.groupby('Revenue_Segment').agg({
-                'Monthly Charges': ['sum', 'mean'],
-                'Churn Value': 'mean',
-                'CLTV': 'mean',
-                'CustomerID': 'count'
-            }).round(2)
-            
-            segment_analysis.columns = ['Total Revenue', 'Avg Revenue', 'Churn Rate', 'Avg CLTV', 'Customer Count']
-            segment_analysis['Churn Rate'] = segment_analysis['Churn Rate'] * 100
-            segment_analysis['Revenue at Risk'] = segment_analysis['Total Revenue'] * segment_analysis['Churn Rate'] / 100
-            
-            # Display segment analysis
-            st.dataframe(segment_analysis.style.format({
-                'Total Revenue': '${:,.2f}',
-                'Avg Revenue': '${:,.2f}',
-                'Churn Rate': '{:.1f}%',
-                'Avg CLTV': '${:,.2f}',
-                'Customer Count': '{:,}',
-                'Revenue at Risk': '${:,.2f}'
-            }))
-            
-            # Add segment insights
-            highest_risk_segment = segment_analysis['Revenue at Risk'].idxmax()
-            st.warning(f"🚨 Highest revenue risk in {highest_risk_segment} segment: ${segment_analysis.loc[highest_risk_segment, 'Revenue at Risk']:,.2f}")
-        
-        except Exception as e:
-            st.error(f"Error in segment analysis: {str(e)}")
-        
-        # Financial Insights
-        st.subheader("💡 Financial Insights & Recommendations")
-        
-        col1, col2 = st.columns(2)
-        
-        with col1:
-            st.markdown("""
-            <div class="insight-card">
-                <h3>📊 Key Financial Findings</h3>
-                <ul>
-                    <li>Monthly revenue at risk: ${:,.2f}</li>
-                    <li>Average CLTV gap: ${:,.2f} (loyal vs churned)</li>
-                    <li>High-value segment churn rate: {:.1f}%</li>
-                    <li>Revenue concentration in top segment: {:.1f}%</li>
-                </ul>
-            </div>
-            """.format(
-                at_risk_revenue,
-                df[df['Churn Value'] == 0]['CLTV'].mean() - df[df['Churn Value'] == 1]['CLTV'].mean(),
-                segment_analysis.loc['High', 'Churn Rate'],
-                segment_analysis.loc['High', 'Total Revenue'] / total_monthly_revenue * 100
-            ), unsafe_allow_html=True)
-            
-        with col2:
-            st.markdown("""
-            <div class="insight-card">
-                <h3>💰 Revenue Protection Strategies</h3>
-                <ul>
-                    <li>Implement targeted retention programs for high-value customers</li>
-                    <li>Develop upgrade paths for medium-segment customers</li>
-                    <li>Create value-added services for revenue growth</li>
-                    <li>Review pricing strategy for at-risk segments</li>
-                </ul>
-            </div>
-            """, unsafe_allow_html=True)
-        
-        # Cost of Churn Analysis
-        st.subheader("💸 Cost of Churn Analysis")
-        
-        try:
-            # Calculate churn costs
-            acquisition_cost = 500  # Example customer acquisition cost
-            service_cost = 100  # Example service cost per customer
-            
-            total_churn_cost = (
-                (at_risk_revenue * 12) +  # Annual revenue loss
-                (df[df['Churn Value'] == 1]['CustomerID'].count() * acquisition_cost) +  # Replacement cost
-                (df[df['Churn Value'] == 1]['CustomerID'].count() * service_cost)  # Service costs
-            )
-            
-            col1, col2, col3 = st.columns(3)
-            
-            with col1:
-                st.metric(
-                    "Annual Revenue Loss",
-                    f"${at_risk_revenue * 12:,.2f}",
-                    f"{df[df['Churn Value'] == 1]['CustomerID'].count():,} customers"
-                )
-                
-            with col2:
-                st.metric(
-                    "Customer Replacement Cost",
-                    f"${df[df['Churn Value'] == 1]['CustomerID'].count() * acquisition_cost:,.2f}",
-                    f"${acquisition_cost:,} per customer"
-                )
-                
-            with col3:
-                st.metric(
-                    "Total Churn Impact",
-                    f"${total_churn_cost:,.2f}",
-                    f"${total_churn_cost/df[df['Churn Value'] == 1]['CustomerID'].count():,.2f} per customer"
-                )
-        
-        except Exception as e:
-            st.error(f"Error in churn cost analysis: {str(e)}")
-            
-        # Investment Recommendations
-        st.markdown("""
-        <div class="insight-card">
-            <h3>💼 Investment Recommendations</h3>
-            <ol>
-                <li><strong>Retention Program Investment</strong>
-                    <ul>
-                        <li>Allocate ${:,.2f} (30% of annual revenue loss) to retention initiatives</li>
-                        <li>Focus on high-value customer segments</li>
-                        <li>Implement early warning systems</li>
-                    </ul>
-                </li>
-                <li><strong>Service Enhancement</strong>
-                    <ul>
-                        <li>Invest in customer service improvements</li>
-                        <li>Develop new value-added services</li>
-                        <li>Upgrade technological infrastructure</li>
-                    </ul>
-                </li>
-                <li><strong>Customer Experience</strong>
-                    <ul>
-                        <li>Improve onboarding process</li>
-                        <li>Enhance digital platforms</li>
-                        <li>Streamline customer support</li>
-                    </ul>
-                </li>
-            </ol>
-        </div>
-        """.format(at_risk_revenue * 12 * 0.3), unsafe_allow_html=True)
-            
-    else:  # Retention Strategies
-        st.header("Retention Strategy Recommendations")
-        
-        st.markdown("""
-        <div class="insight-card">
-            <h3>1. Contract Optimization 📋</h3>
-            <ul>
-                <li>Promote long-term contracts with incentives</li>
-                <li>Develop loyalty programs for month-to-month customers</li>
-                <li>Create special offers for contract renewals</li>
-            </ul>
-        </div>
-        
-        <div class="insight-card">
-            <h3>2. Service Enhancement 🌟</h3>
-            <ul>
-                <li>Improve online security and support services</li>
-                <li>Introduce bundled services packages</li>
-                <li>Enhance customer support quality</li>
-            </ul>
-        </div>
-        
-        <div class="insight-card">
-            <h3>3. Early Intervention Program ⚡</h3>
-            <ul>
-                <li>Monitor customer satisfaction in first 12 months</li>
-                <li>Implement proactive support outreach</li>
-                <li>Develop early warning system for churn risk</li>
-            </ul>
-        </div>
-        
-        <div class="insight-card">
-            <h3>4. Competitive Pricing Strategy 💰</h3>
-            <ul>
-                <li>Regular market price analysis</li>
-                <li>Flexible pricing for high-risk segments</li>
-                <li>Value-added services for price-sensitive customers</li>
-            </ul>
-        </div>
-        """, unsafe_allow_html=True)
 
-else:
-    st.error("Unable to load data. Please check the data file and try again.")
+        with col2:
+            reasons = (
+                df.loc[df["Churn Value"] == 1, "Churn Reason"]
+                .value_counts()
+                .head(8)
+                .reset_index()
+            )
+            reasons.columns = ["Churn Reason", "Count"]
+            reasons["Pct_of_All_Churned"] = 100.0 * reasons["Count"] / kpis["n_churned"]
+            fig2 = px.bar(
+                reasons.iloc[::-1],
+                x="Pct_of_All_Churned",
+                y="Churn Reason",
+                orientation="h",
+                text=reasons.iloc[::-1]["Pct_of_All_Churned"].round(1).astype(str) + "%",
+                title="Top 8 Churn Reasons (% of All 1,869 Churned Subscribers)",
+                labels={"Pct_of_All_Churned": "Share of Total Churned (%)"},
+            )
+            fig2.update_traces(textposition="outside")
+            st.plotly_chart(fig2, use_container_width=True)
 
-# Footer
-st.markdown("---")
-st.markdown(f"Last updated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    elif page == "Survival & Lapse Analysis":
+        st.header("Actuarial Kaplan-Meier Survival & Monthly Lapse Hazard")
+        strat_col = st.selectbox("Stratify Persistency Curve By", ["Contract", "Internet Service", "Payment Method"])
+        lr = logrank_test_groups(df, strat_col)
+        st.info(
+            f"Mantel-Haenszel Log-Rank Test ({strat_col}): chi2 = {lr['test_statistic']:,.2f}, "
+            f"df = {lr['degrees_of_freedom']}, p = {lr['p_value']:.2e}"
+        )
+
+        col1, col2 = st.columns(2)
+        with col1:
+            fig_km = go.Figure()
+            for grp in lr["summary"]["group"]:
+                sub = df[df[strat_col] == grp]
+                km = kaplan_meier_curve(sub["Tenure Months"], sub["Churn Value"])
+                fig_km.add_trace(
+                    go.Scatter(
+                        x=km["tenure_month"],
+                        y=km["survival_S_t"],
+                        mode="lines",
+                        line_shape="hv",
+                        name=f"{grp} (S72={km['survival_S_t'].iloc[-1]:.1%})",
+                    )
+                )
+            fig_km.update_layout(
+                title=f"Kaplan-Meier Survival S(t) by {strat_col}",
+                xaxis_title="Tenure (Months)",
+                yaxis_title="Survival Probability S(t)",
+                yaxis_range=[0, 1.03],
+            )
+            st.plotly_chart(fig_km, use_container_width=True)
+
+        with col2:
+            km_all = kaplan_meier_curve(df["Tenure Months"], df["Churn Value"])
+            km_all["hazard_pct"] = 100.0 * km_all["hazard_q_t"]
+            km_all["ma6_pct"] = km_all["hazard_pct"].rolling(6, min_periods=1, center=True).mean()
+            fig_hz = go.Figure()
+            fig_hz.add_trace(go.Bar(x=km_all["tenure_month"], y=km_all["hazard_pct"], name="Monthly q_t (%)", opacity=0.45))
+            fig_hz.add_trace(go.Scatter(x=km_all["tenure_month"], y=km_all["ma6_pct"], mode="lines", name="6-Month Centered MA", line=dict(width=2.5, color="#c0392b")))
+            fig_hz.update_layout(
+                title="Portfolio Monthly Empirical Hazard q_t = d_t / n_t",
+                xaxis_title="Tenure (Months)",
+                yaxis_title="Monthly Exit Hazard (%)",
+            )
+            st.plotly_chart(fig_hz, use_container_width=True)
+
+        st.subheader("Group Survival Summary")
+        st.dataframe(lr["summary"].style.format({"crude_churn_rate": "{:.2%}", "km_S_24m": "{:.2%}", "km_S_72m": "{:.2%}"}), use_container_width=True)
+
+    elif page == "Model Diagnostics & Risk Scoring":
+        st.header("Leakage-Free Model Validation & Active Portfolio Risk Scoring")
+        st.markdown(f"**Selected Champion Pipeline (by 5-Fold CV ROC-AUC):** `{metadata['selected_model_name']}`")
+
+        c_df = pd.DataFrame(metadata["holdout_summary"])
+        st.subheader("Held-Out Test Benchmark (n = 1,409)")
+        st.dataframe(
+            c_df[["model", "roc_auc", "pr_auc", "top_decile_lift", "brier", "calib_slope", "spiegelhalter_p", "empc_per_customer"]].round(4),
+            use_container_width=True,
+        )
+
+        st.subheader("Active-Subscriber Calibrated Risk Distribution (Excluding Churned & Leaking Churn Score)")
+        active_df = df.loc[active_mask].copy()
+        active_df["Predicted_Churn_Prob"] = active_probs
+        active_df["Risk_Tier"] = pd.cut(
+            active_df["Predicted_Churn_Prob"],
+            bins=[0.0, 0.15, 0.35, 1.0],
+            labels=["Low (<15%)", "Medium (15%-35%)", "High (>=35%)"],
+            include_lowest=True,
+        )
+        tier_tbl = (
+            active_df.groupby("Risk_Tier", observed=True)
+            .agg(
+                active_customers=("CustomerID", "count"),
+                mean_pred_prob=("Predicted_Churn_Prob", "mean"),
+                active_mrr=("Monthly Charges", "sum"),
+                expected_mrr_at_risk=("Monthly Charges", lambda s: float(np.sum(s * active_df.loc[s.index, "Predicted_Churn_Prob"]))),
+            )
+            .reset_index()
+        )
+        st.dataframe(tier_tbl.round(2), use_container_width=True)
+
+        st.subheader("Interactive Single-Subscriber Risk Scorer")
+        with st.form("single_scorer"):
+            s1, s2, s3 = st.columns(3)
+            tenure = s1.slider("Tenure Months", 0, 72, 12)
+            monthly = s2.slider("Monthly Charges ($)", 18.0, 120.0, 75.0)
+            contract = s3.selectbox("Contract", ["Month-to-month", "One year", "Two year"])
+            internet = s1.selectbox("Internet Service", ["Fiber optic", "DSL", "No"])
+            pay = s2.selectbox("Payment Method", ["Electronic check", "Mailed check", "Bank transfer (automatic)", "Credit card (automatic)"])
+            sec = s3.selectbox("Online Security", ["No", "Yes"] if internet != "No" else ["No internet service"])
+            dependents = s1.selectbox("Dependents", ["No", "Yes"])
+            paperless = s2.selectbox("Paperless Billing", ["Yes", "No"])
+            submitted = st.form_submit_button("Score Subscriber")
+            if submitted:
+                sample = build_subscriber_feature_row(
+                    tenure_months=tenure,
+                    monthly_charges=monthly,
+                    contract=contract,
+                    internet_service=internet,
+                    payment_method=pay,
+                    online_security=sec,
+                    dependents=dependents,
+                    paperless_billing=paperless,
+                )
+                prob = float(pipeline.predict_proba(sample)[0, 1])
+                st.success(f"Predicted Churn Probability: **{prob:.2%}**")
+
+    else:
+        st.header("Verbraken et al. (2013) Expected Maximum Profit Simulator")
+        st.caption("Out-of-sample EMPC evaluated strictly on the held-out test split (n = 1,409).")
+        c1, c2, c3, c4 = st.columns(4)
+        clv_val = c1.slider("Assumed Remaining CLV ($)", 300.0, 1500.0, 740.0, step=20.0)
+        d_val = c2.slider("Retention Incentive d ($)", 10.0, 150.0, 60.0, step=5.0)
+        f_val = c3.slider("Contact Cost f ($)", 2.0, 40.0, 15.0, step=1.0)
+        gamma_mean = c4.slider("Expected Save Rate E[gamma]", 0.10, 0.60, 0.30, step=0.05)
+
+        alpha_g = 20.0 * gamma_mean
+        beta_g = 20.0 * (1.0 - gamma_mean)
+        empc_res = compute_empc(
+            y_test,
+            probs_test,
+            clv=clv_val,
+            incentive_cost=d_val,
+            contact_cost=f_val,
+            gamma_alpha=alpha_g,
+            gamma_beta=beta_g,
+        )
+
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Held-Out EMPC (Beta Save Rate)", f"${empc_res['empc_per_customer']:.2f} / cust")
+        m2.metric("Expected Optimal Target Fraction", f"{empc_res['empc_optimal_fraction']:.1%}")
+        m3.metric("Deterministic Peak Profit (at E[gamma])", f"${empc_res['mpc_at_mean_gamma']:.2f} / cust", f"cutoff p* = {empc_res['mpc_optimal_threshold']:.3f}")
+
+        cdf = empc_res["profit_curve"].sort_values("target_fraction")
+        fig_emp = px.line(
+            cdf,
+            x="target_fraction",
+            y="profit_per_customer_at_mean_gamma",
+            title="Out-of-Sample Retention Profit Curve (Held-Out Test Set, n = 1,409)",
+            labels={"target_fraction": "Fraction of Portfolio Targeted", "profit_per_customer_at_mean_gamma": "Expected Profit / Customer ($)"},
+        )
+        fig_emp.add_hline(y=0.0, line_dash="dash", line_color="black")
+        st.plotly_chart(fig_emp, use_container_width=True)
+
+        ev_active = compute_individual_retention_ev(
+            active_probs,
+            np.full_like(active_probs, clv_val),
+            gamma=gamma_mean,
+            incentive_cost=d_val,
+            contact_cost=f_val,
+        )
+        st.info(
+            f"Applying positive-EV targeting to the **{int(kpis['n_active']):,} currently active** subscribers "
+            f"selects **{ev_active['n_targeted']:,} accounts ({ev_active['target_fraction']:.1%})**, generating an "
+            f"expected net retention gain of **${ev_active['total_expected_net_profit']:,.2f}** "
+            f"(${ev_active['mean_expected_net_profit_per_cust']:.2f} per active subscriber)."
+        )
+
+
+if __name__ == "__main__":
+    main()

@@ -19,6 +19,7 @@ wheels/
 *.egg-info/
 .installed.cfg
 *.egg
+.pytest_cache/
 
 # Jupyter Notebook
 .ipynb_checkpoints
@@ -56,7 +57,6 @@ Thumbs.db
 *.xlsx
 *.joblib
 
-# But allow specific files
+# Allow tracked dataset and production pipeline artifact
 !data/Telco_customer_churn.xlsx
-!models/xgb_model.joblib
-!models/transformers.joblib 
+!models/churn_pipeline.joblib

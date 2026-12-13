@@ -1,129 +1,180 @@
-import pandas as pd
+"""Data loading, schema validation, and leakage-free preprocessing for IBM Telco Churn."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import List, Optional
+
 import numpy as np
-from sklearn.preprocessing import StandardScaler, LabelEncoder
-import logging
+import pandas as pd
+from sklearn.base import BaseEstimator, TransformerMixin
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
-# Configure logging
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
+DATA_PATH = Path(__file__).resolve().parent.parent / "data" / "Telco_customer_churn.xlsx"
+TARGET_COL = "Churn Value"
 
-def preprocess_data(df):
-    """
-    Preprocess the customer churn data for modeling.
-    
-    Parameters:
-    -----------
-    df : pandas.DataFrame
-        Raw customer data
-        
-    Returns:
-    --------
-    pandas.DataFrame
-        Preprocessed data ready for modeling
-    dict
-        Dictionary containing fitted encoders and scalers
-    """
-    # Create a copy
-    df_processed = df.copy()
-    
-    # Drop location-specific columns
-    location_cols = ['City', 'State', 'Country', 'Zip Code', 'Lat Long', 'Latitude', 'Longitude']
-    df_processed = df_processed.drop(columns=location_cols, errors='ignore')
-    
-    # Handle Total Charges with improved missing value treatment
-    total_charges_null = df_processed['Total Charges'].isnull().sum()
-    if total_charges_null > 0:
-        logger.info(f"Found {total_charges_null} missing values in Total Charges")
-        
-        # Convert to numeric, keeping track of conversion errors
-        df_processed['Total Charges'] = pd.to_numeric(df_processed['Total Charges'], errors='coerce')
-        
-        # Calculate imputation value based on tenure and monthly charges
-        df_processed['Total Charges'] = df_processed.apply(
-            lambda row: row['Monthly Charges'] * row['Tenure Months'] 
-            if pd.isnull(row['Total Charges']) 
-            else row['Total Charges'],
-            axis=1
-        )
-        
-        logger.info("Imputed missing Total Charges using Monthly Charges * Tenure")
-    
-    # Rename columns to match banking context
-    column_mapping = {
-        'Monthly Charges': 'MonthlyBankFees',
-        'Total Charges': 'TotalBalance',
-        'Tenure Months': 'YearsWithBank',
-        'Phone Service': 'DebitCard',
-        'Multiple Lines': 'CreditCard',
-        'Internet Service': 'OnlineBanking',
-        'Online Security': 'SecureLogin2FA',
-        'Online Backup': 'AutomaticSavings',
-        'Device Protection': 'FraudProtection',
-        'Tech Support': 'CustomerSupport',
-        'Streaming TV': 'BillPay',
-        'Streaming Movies': 'MobilePayments'
-    }
-    df_processed = df_processed.rename(columns=column_mapping)
-    
-    # Convert YearsWithBank from months to years
-    df_processed['YearsWithBank'] = df_processed['YearsWithBank'] / 12
-    
-    # Initialize dictionary to store transformers
-    transformers = {}
-    
-    # Encode categorical variables
-    categorical_cols = df_processed.select_dtypes(include=['object']).columns
-    categorical_cols = [col for col in categorical_cols if col not in ['CustomerID', 'Churn Label', 'Churn Reason']]
-    
-    for col in categorical_cols:
-        le = LabelEncoder()
-        df_processed[col] = le.fit_transform(df_processed[col])
-        transformers[f'{col}_encoder'] = le
-    
-    # Scale numerical features
-    numerical_cols = ['YearsWithBank', 'MonthlyBankFees', 'TotalBalance']
-    scaler = StandardScaler()
-    df_processed[numerical_cols] = scaler.fit_transform(df_processed[numerical_cols])
-    transformers['numerical_scaler'] = scaler
-    
-    # Verify no missing values remain
-    missing_values = df_processed[numerical_cols].isnull().sum()
-    if missing_values.any():
-        logger.warning(f"Remaining missing values after preprocessing: {missing_values}")
-    
-    return df_processed, transformers
+# Columns that must NEVER enter predictive models (identifiers, geographic constants,
+# post-hoc target proxies, or IBM's synthetic Churn Score / undocumented CLTV).
+LEAKAGE_AND_ID_COLS: List[str] = [
+    "CustomerID",
+    "Count",
+    "Country",
+    "State",
+    "City",
+    "Zip Code",
+    "Lat Long",
+    "Latitude",
+    "Longitude",
+    "Churn Label",
+    "Churn Score",
+    "Churn Reason",
+    "CLTV",
+]
 
-def prepare_features(df):
+DEMOGRAPHIC_COLS: List[str] = [
+    "Gender",
+    "Senior Citizen",
+    "Partner",
+    "Dependents",
+]
+
+SERVICE_AND_CONTRACT_COLS: List[str] = [
+    "Phone Service",
+    "Multiple Lines",
+    "Internet Service",
+    "Online Security",
+    "Online Backup",
+    "Device Protection",
+    "Tech Support",
+    "Streaming TV",
+    "Streaming Movies",
+    "Contract",
+    "Paperless Billing",
+    "Payment Method",
+]
+
+ADDON_SERVICE_COLS: List[str] = [
+    "Online Security",
+    "Online Backup",
+    "Device Protection",
+    "Tech Support",
+    "Streaming TV",
+    "Streaming Movies",
+]
+
+ACTIVE_NUMERIC_COLS: List[str] = [
+    "Tenure Months",
+    "Monthly Charges",
+    "Avg_Monthly_Charge_Drift",
+    "AddOn_Service_Count",
+    "Has_AutoPay",
+]
+
+COHORT_NUMERIC_COLS: List[str] = [
+    "Monthly Charges",
+    "AddOn_Service_Count",
+    "Has_AutoPay",
+]
+
+ACTIVE_PORTFOLIO_FEATURES: List[str] = (
+    ACTIVE_NUMERIC_COLS + DEMOGRAPHIC_COLS + SERVICE_AND_CONTRACT_COLS
+)
+
+# Strictly time-zero / contract-level features excluding attained tenure (for survival & cohort analysis)
+COHORT_ACQUISITION_FEATURES: List[str] = (
+    COHORT_NUMERIC_COLS + DEMOGRAPHIC_COLS + SERVICE_AND_CONTRACT_COLS
+)
+
+# Full-rank subset for Cox PH regression (omits aggregate sums AddOn_Service_Count & Has_AutoPay
+# that are exact linear combinations of the individual service and payment dummies).
+COX_NUMERIC_COLS: List[str] = ["Monthly Charges"]
+COX_COHORT_FEATURES: List[str] = COX_NUMERIC_COLS + DEMOGRAPHIC_COLS + SERVICE_AND_CONTRACT_COLS
+
+
+class TelcoServiceCleaner(BaseEstimator, TransformerMixin):
+    """Collapse redundant 'No internet service' / 'No phone service' strings to 'No'.
+
+    Because 'Internet Service' and 'Phone Service' already encode service absence,
+    collapsing nested sub-service labels removes 7 exact collinear dummy columns.
     """
-    Prepare feature matrix X and target variable y
-    
-    Parameters:
-    -----------
-    df : pandas.DataFrame
-        Preprocessed data
-        
-    Returns:
-    --------
-    numpy.ndarray
-        Feature matrix X
-    numpy.ndarray
-        Target variable y
-    list
-        Feature names
+
+    def fit(self, X: pd.DataFrame, y=None) -> "TelcoServiceCleaner":
+        self.feature_names_in_ = list(pd.DataFrame(X).columns)
+        return self
+
+    def transform(self, X: pd.DataFrame) -> pd.DataFrame:
+        out = pd.DataFrame(X).copy()
+        cols_to_clean = ["Multiple Lines"] + ADDON_SERVICE_COLS
+        for col in cols_to_clean:
+            if col in out.columns:
+                out[col] = out[col].replace(
+                    {"No internet service": "No", "No phone service": "No"}
+                )
+        return out
+
+    def get_feature_names_out(self, input_features=None) -> np.ndarray:
+        return np.asarray(self.feature_names_in_, dtype=object)
+
+
+def load_and_clean_telco_data(path: Optional[Path | str] = None) -> pd.DataFrame:
+    """Load the IBM California Telco dataset preserving honest domain columns.
+
+    Fixes:
+    - Strips whitespace in Total Charges and coerces to float; verifies all 11 blanks
+      correspond to Tenure Months == 0 and imputes 0.0.
+    - Engineers zero-leakage row-wise features (AddOn_Service_Count, Has_AutoPay,
+      Avg_Monthly_Charge_Drift) to avoid raw Total Charges multicollinearity.
     """
-    # Define features to use
-    feature_cols = [
-        'YearsWithBank', 'MonthlyBankFees', 'TotalBalance',
-        'DebitCard', 'CreditCard', 'OnlineBanking', 'SecureLogin2FA',
-        'AutomaticSavings', 'FraudProtection', 'CustomerSupport',
-        'BillPay', 'MobilePayments', 'Contract', 'PaperlessBilling',
-        'PaymentMethod'
-    ]
-    
-    # Remove any columns that don't exist in the dataframe
-    feature_cols = [col for col in feature_cols if col in df.columns]
-    
-    X = df[feature_cols].values
-    y = df['Churn Value'].values
-    
-    return X, y, feature_cols
+    xlsx_path = Path(path) if path is not None else DATA_PATH
+    df = pd.read_excel(xlsx_path).copy()
+
+    raw_tc = df["Total Charges"].astype(str).str.strip()
+    tc_num = pd.to_numeric(raw_tc.replace("", np.nan), errors="coerce")
+    nan_mask = tc_num.isna()
+    if nan_mask.any():
+        bad_tenures = df.loc[nan_mask, "Tenure Months"]
+        if (bad_tenures > 0).any():
+            raise ValueError("Found missing Total Charges for customers with Tenure Months > 0")
+        tc_num = tc_num.fillna(0.0)
+
+    df["Total Charges"] = tc_num.astype(float)
+    df["Monthly Charges"] = pd.to_numeric(df["Monthly Charges"], errors="raise").astype(float)
+    df["Tenure Months"] = pd.to_numeric(df["Tenure Months"], errors="raise").astype(int)
+    df[TARGET_COL] = pd.to_numeric(df[TARGET_COL], errors="raise").astype(int)
+
+    if not set(df[TARGET_COL].unique()).issubset({0, 1}):
+        raise ValueError("Churn Value must be binary {0, 1}")
+
+    df["AddOn_Service_Count"] = (df[ADDON_SERVICE_COLS] == "Yes").sum(axis=1).astype(int)
+    df["Has_AutoPay"] = (
+        df["Payment Method"].astype(str).str.contains("(automatic)", regex=False).astype(int)
+    )
+    df["Avg_Monthly_Charge_Drift"] = np.where(
+        df["Tenure Months"] > 0,
+        (df["Total Charges"] / np.maximum(df["Tenure Months"], 1)) - df["Monthly Charges"],
+        0.0,
+    ).astype(float)
+
+    return df
+
+
+def build_preprocessor(
+    numeric_cols: List[str],
+    categorical_cols: List[str],
+) -> Pipeline:
+    """Create a leakage-free Pipeline step cleaning redundant labels and encoding features."""
+    ct = ColumnTransformer(
+        transformers=[
+            ("num", StandardScaler(), list(numeric_cols)),
+            (
+                "cat",
+                OneHotEncoder(drop="first", handle_unknown="ignore", sparse_output=False),
+                list(categorical_cols),
+            ),
+        ],
+        remainder="drop",
+        verbose_feature_names_out=False,
+    )
+    return Pipeline(steps=[("clean_services", TelcoServiceCleaner()), ("encode", ct)])
